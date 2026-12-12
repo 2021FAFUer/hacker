@@ -1,22 +1,62 @@
 function main(config) {
-  // 清除机场订阅原有规则与规则集；下方会写入本脚本自己的规则。
-  config["rules"] = [];
-  config["rule-providers"] = {};
-  config["mixed-port"] = 7890;
-  config["mode"] = "rule";
-  config["unified-delay"] = true;
-  config["tcp-concurrent"] = true;
-  config["log-level"] = "error";
-  config["ipv6"] = false;
-  config["allow-lan"] = false;
-  config["find-process-mode"] = "always";
-  config["keep-alive-interval"] = 30;
-  config["keep-alive-idle"] = 30;
-  config["disable-keep-alive"] = false;
-  config["profile"] = {
-    "store-selected": true,
-    "store-fake-ip": true
+  if (!config || typeof config !== "object" || Array.isArray(config)) {
+    throw new TypeError("main(config) requires a configuration object");
+  }
+
+  // 读取全局扩展覆写配置中的中文自定义规则
+  const normalizeRules = value =>
+    Array.isArray(value)
+      ? value
+          .filter(rule => typeof rule === "string")
+          .map(rule => rule.trim())
+          .filter(Boolean)
+      : [];
+
+  const customPrepend = normalizeRules(config["前置规则"]);
+  const customAppend = normalizeRules(config["后置规则"]);
+  const customDelete = new Set(normalizeRules(config["删除规则"]));
+
+  // 这些字段只供扩展脚本使用，不交给 Mihomo 内核
+  delete config["前置规则"];
+  delete config["后置规则"];
+  delete config["删除规则"];
+
+  // 同时读取两种节点来源：proxies 和 proxy-providers
+  const providerMap =
+    config["proxy-providers"] &&
+    typeof config["proxy-providers"] === "object" &&
+    !Array.isArray(config["proxy-providers"])
+      ? config["proxy-providers"]
+      : {};
+  const providers = Object.keys(providerMap);
+
+  // 给策略组附加 proxy-providers，同时保留原有 use 配置
+  const attachProviders = group => {
+    if (providers.length) {
+      const existing = Array.isArray(group.use) ? group.use : [];
+      group.use = Array.from(new Set(existing.concat(providers)));
+    }
+    return group;
   };
+
+  // 通过 use 引入的 provider 节点依赖 provider 自己的健康检查
+  // 保留机场已有参数，只确保健康检查被启用
+  for (const providerName of providers) {
+    const provider = providerMap[providerName];
+
+    if (!provider || typeof provider !== "object") {
+      continue;
+    }
+
+    provider["health-check"] = {
+      url: "http://www.google-analytics.com/generate_204",
+      interval: 600,
+      timeout: 5000,
+      lazy: true,
+      ...(provider["health-check"] || {}),
+      enable: true
+    };
+  }
 
   config["dns"] = {
     "enable": true,
@@ -217,6 +257,7 @@ function main(config) {
     group["expected-status"] = 204;
     delete group["disable-udp"];
     delete group.strategy;
+    attachProviders(group);
   });
 
   function findDefaultAirportGroup() {
@@ -323,16 +364,20 @@ function main(config) {
   var domesticIcon = getGroupIcon("国内直连");
   if (domesticIcon) domesticDirectGroup.icon = domesticIcon;
 
-  var mainSelector = {
+  var mainSelector = attachProviders({
     "name": "一键代理",
     "type": "select",
     "proxies": availableRegions.concat(["国内直连"])
-  };
+  });
   var mainIcon = getGroupIcon("一键代理");
   if (mainIcon) mainSelector.icon = mainIcon;
 
   function createBusinessGroup(name) {
-    var group = {"name": name, "type": "select", "proxies": availableRegions.concat(["国内直连"])};
+    var group = attachProviders({
+      "name": name,
+      "type": "select",
+      "proxies": availableRegions.concat(["国内直连"])
+    });
     var icon = getGroupIcon(name);
     if (icon) group.icon = icon;
     return group;
@@ -360,7 +405,7 @@ function main(config) {
     .concat(regionGroups)
     .concat([domesticDirectGroup]);
 
-  config["rules"] = [
+  var defaultRules = [
     "DOMAIN-SUFFIX,lan,DIRECT",
     "DOMAIN-SUFFIX,local,DIRECT",
     "DOMAIN-SUFFIX,localhost,DIRECT",
@@ -392,6 +437,13 @@ function main(config) {
     "GEOIP,cn,国内直连,no-resolve",
     "MATCH,一键代理"
   ];
+
+  config["rules"] = customPrepend.concat(
+    defaultRules.filter(function(rule) {
+      return !customDelete.has(rule);
+    }),
+    customAppend
+  );
 
   return config;
 }
